@@ -37,6 +37,7 @@ both:
 | `brainstorm_antigravity` | `topic`, `context?`, … | Structured ideation: generate, weigh, and recommend ideas. |
 | `antigravity_image` | `prompt`, `output_path?`, … | Generate an image and save it (needs an image-capable agy model). |
 | `antigravity_status` | — | Bridge health + a list of all jobs and their state (no model call). |
+| `antigravity_progress` | `job_id` | Check in on a running job (elapsed, step count, latest activity) without waiting for it. |
 | `antigravity_result` | `job_id` | Fetch a background job's reply, or report it's still running. |
 | `antigravity_cancel` | `job_id` | Kill a running background job. |
 
@@ -68,6 +69,21 @@ antigravity_result("a1b2c3...")
   -> the full adversarial critique
 ```
 
+To check in mid-flight, call `antigravity_progress("a1b2c3...")` — it reports
+how long the job has run and (once agy has indexed its transcript) how many
+steps it has taken, without blocking.
+
+### agy is an agent — tools are disabled by default
+
+`agy` is an autonomous coding agent: left unconstrained it may run shell
+commands, builds, and spawn subagents to answer — each a separate process (and,
+on Windows, a console window). For a Q&A/review bridge that's usually unwanted
+noise, so by default this server injects a directive telling agy to answer
+directly **without executing tools** (it may still read files you explicitly
+pass). All subprocesses are also spawned with `CREATE_NO_WINDOW` on Windows so
+no console windows pop up. Set `ANTIGRAVITY_ALLOW_TOOLS=1` if you *want* agy to
+act agentically (e.g. run tests as part of a review).
+
 ## Requirements
 
 - Python 3.10+
@@ -96,6 +112,7 @@ All settings are optional environment variables (see [`.env.example`](.env.examp
 | `ANTIGRAVITY_HOME` | `~/.gemini/antigravity-cli` | agy data dir (brain/, cache/) |
 | `ANTIGRAVITY_JOBS_DIR` | `<home>/.mcp-jobs` | Background job records + scratch dirs |
 | `ANTIGRAVITY_MODEL` | _(agy default)_ | Default model display name |
+| `ANTIGRAVITY_ALLOW_TOOLS` | `0` | `1` lets agy run shell/build/subagent tools instead of answering directly |
 | `ANTIGRAVITY_TIMEOUT` | `300` | Default sync per-call timeout (s) |
 | `ANTIGRAVITY_BG_TIMEOUT` | `1800` | Default background per-call timeout (s) |
 | `ANTIGRAVITY_SKIP_PERMISSIONS` | `1` | Auto-approve tool prompts so headless calls can't deadlock |

@@ -81,6 +81,26 @@ SKIP_PERMISSIONS = os.environ.get("ANTIGRAVITY_SKIP_PERMISSIONS", "1") not in (
 #: Seconds to poll for the transcript to flush after a sync agy call exits.
 FLUSH_WAIT = float(os.environ.get("ANTIGRAVITY_FLUSH_WAIT", "8"))
 
+#: agy is an autonomous agent: left alone it may run shell commands, builds, and
+#: spawn subagents to answer — each a separate process (and console window on
+#: Windows). For a Q&A/review bridge we usually want it to just respond, so by
+#: default we inject a directive telling it not to execute tools. Set
+#: ANTIGRAVITY_ALLOW_TOOLS=1 to let agy act agentically (run commands, etc.).
+ALLOW_TOOLS = os.environ.get("ANTIGRAVITY_ALLOW_TOOLS", "0") in ("1", "true", "True")
+
+#: Windows process-creation flags. CREATE_NO_WINDOW suppresses console windows;
+#: CREATE_NEW_PROCESS_GROUP isolates background jobs from our Ctrl-C group.
+_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_NEW_PROCESS_GROUP = 0x00000200 if os.name == "nt" else 0
+
+#: Prepended to prompts (unless ALLOW_TOOLS) to stop agy from spawning shells.
+NO_TOOLS_DIRECTIVE = (
+    "Answer directly using your own knowledge and reasoning. Do NOT run terminal "
+    "or shell commands, do NOT run builds or tests, and do NOT spawn subagents. "
+    "You may read any files that are explicitly provided to you, but otherwise "
+    "respond without using tools.\n\n"
+)
+
 
 logging.basicConfig(
     level=os.environ.get("ANTIGRAVITY_LOG_LEVEL", "INFO").upper(),
@@ -124,6 +144,113 @@ def _conv_for_cwd(cwd: Path | str) -> str | None:
         if os.path.normcase(os.path.abspath(key)) == target:
             return value
     return None
+
+
+def _brain_conv_ids() -> list[str]:
+    """Conversation ids that currently have a brain directory."""
+    if not BRAIN_DIR.is_dir():
+        return []
+    return sorted(p.name for p in BRAIN_DIR.glob("*") if p.is_dir())
+
+
+def _claimed_convs(exclude_job: str) -> set[str]:
+    """Conversation ids already attributed to other jobs (avoids cross-claiming)."""
+    claimed: set[str] = set()
+    if not JOBS_DIR.is_dir():
+        return claimed
+    for d in JOBS_DIR.glob("*"):
+        if not d.is_dir() or d.name == exclude_job:
+            continue
+        other = _load_record(d.name)
+        if other:
+            for key in ("conversation_id", "discovered_conv"):
+                if other.get(key):
+                    claimed.add(other[key])
+    return claimed
+
+
+def _resolve_conv(rec: dict) -> str | None:
+    """Best-effort conversation id for a job, for live progress.
+
+    Order: an id already pinned on the record -> agy's authoritative cache
+    mapping (written at completion) -> the new brain dir that appeared after the
+    job started and isn't claimed by another job. Unknown => None.
+    """
+    if rec.get("conversation_id"):
+        return rec["conversation_id"]
+    job_id = rec.get("job_id", "")
+    scratch = JOBS_DIR / job_id / "ws"
+    cached = _conv_for_cwd(scratch)
+    if cached:
+        return cached
+    if rec.get("discovered_conv"):
+        return rec["discovered_conv"]
+    before = set(rec.get("brain_before") or [])
+    started = float(rec.get("started_ts", 0))
+    claimed = _claimed_convs(job_id)
+    candidates = []
+    for conv in _brain_conv_ids():
+        if conv in before or conv in claimed:
+            continue
+        transcript = _transcript_for(conv)
+        try:
+            if transcript.is_file() and transcript.stat().st_mtime >= started - 1.0:
+                candidates.append(conv)
+        except OSError:
+            continue
+    # Only trust an unambiguous match; otherwise wait for the cache to resolve.
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _new_brain_dirs(rec: dict) -> list[str]:
+    """Brain dirs that appeared after this job started (transcript not required).
+
+    agy creates the conversation directory within seconds but only flushes the
+    transcript file near the end, so the bare directory's existence is the
+    earliest 'agy has started working' signal we have.
+    """
+    before = set(rec.get("brain_before") or [])
+    claimed = _claimed_convs(rec.get("job_id", ""))
+    started = float(rec.get("started_ts", 0))
+    out = []
+    for conv in _brain_conv_ids():
+        if conv in before or conv in claimed:
+            continue
+        try:
+            if (BRAIN_DIR / conv).stat().st_mtime >= started - 1.0:
+                out.append(conv)
+        except OSError:
+            continue
+    return out
+
+
+def _pid_alive(pid) -> bool | None:
+    """Whether a pid is still running. None if unknown/unsupported."""
+    if not pid:
+        return None
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+        )
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
 
 
 def _extract_reply(transcript: Path) -> str | None:
@@ -178,19 +305,41 @@ def _find_reply(scratch: Path, conv_id: str | None):
     return None, transcript
 
 
+def _read_entries(transcript: Path) -> list[dict]:
+    """Parse all JSONL entries from a transcript (best-effort, skips bad lines)."""
+    entries: list[dict] = []
+    try:
+        with transcript.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        pass
+    return entries
+
+
 # --------------------------------------------------------------------------- #
 # Command construction + execution
 # --------------------------------------------------------------------------- #
 
 
 def _compose(prompt: str, files: list[str] | None) -> str:
-    if not files:
-        return prompt
-    listing = "\n".join(f"- {os.path.abspath(f)}" for f in files)
-    return (
-        f"{prompt}\n\nThe following files have been added to your workspace; "
-        f"read them as needed:\n{listing}"
-    )
+    parts = []
+    if not ALLOW_TOOLS:
+        parts.append(NO_TOOLS_DIRECTIVE)
+    parts.append(prompt)
+    if files:
+        listing = "\n".join(f"- {os.path.abspath(f)}" for f in files)
+        parts.append(
+            "\n\nThe following files have been added to your workspace; "
+            f"read them as needed:\n{listing}"
+        )
+    return "".join(parts)
 
 
 def _grant_dirs(workspace: str | None, files: list[str] | None) -> list[str]:
@@ -251,8 +400,12 @@ def _popen_detached(cmd: list[str], cwd: Path, log_path: Path) -> subprocess.Pop
         "stdin": subprocess.DEVNULL,
     }
     if os.name == "nt":
-        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP — survive parent exit.
-        kwargs["creationflags"] = 0x00000008 | 0x00000200
+        # CREATE_NO_WINDOW keeps agy (a console app) and the children that
+        # inherit from it from popping visible console windows. We intentionally
+        # do NOT use DETACHED_PROCESS: for a console app that flag forces a brand
+        # new console window to be allocated. CREATE_NEW_PROCESS_GROUP keeps the
+        # job out of our Ctrl-C group so it survives independently.
+        kwargs["creationflags"] = _NO_WINDOW | _NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
     return subprocess.Popen(cmd, **kwargs)
@@ -283,6 +436,10 @@ def _execute(
         conversation_id=conversation_id,
         timeout_s=timeout_s,
     )
+    # Snapshot existing conversations so we can spot the NEW brain dir this job
+    # creates (it appears within seconds — long before agy writes its cache
+    # mapping at the end), enabling live progress.
+    brain_before = _brain_conv_ids()
     started = time.time()
     rec = {
         "job_id": job_id,
@@ -294,6 +451,7 @@ def _execute(
         "workspace": workspace,
         "files": files or [],
         "conversation_id": conversation_id,
+        "brain_before": brain_before,
         "prompt_preview": prompt[:200],
         "status": "running",
     }
@@ -327,7 +485,12 @@ def _execute(
     # Synchronous path.
     try:
         proc = subprocess.run(
-            cmd, cwd=str(scratch), capture_output=True, text=True, timeout=timeout_s + 30
+            cmd,
+            cwd=str(scratch),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s + 30,
+            creationflags=_NO_WINDOW,  # suppress agy's console window on Windows
         )
     except FileNotFoundError:
         rec["status"] = "failed"
@@ -578,6 +741,67 @@ def antigravity_image(
 
 
 @mcp.tool()
+def antigravity_progress(job_id: str) -> str:
+    """Check in on a still-running background job without waiting for it.
+
+    Reports a coarse phase — starting / working / finalizing / done / failed —
+    backed by the agy process's liveness and whether it has created its
+    conversation yet. (agy flushes its transcript in one shot near the end, so
+    per-step streaming isn't available; this is the honest signal there is.)
+    Use ``antigravity_result`` to collect the final answer once done.
+
+    Args:
+        job_id: The id returned when the job was started.
+    """
+    rec = _load_record(job_id)
+    if rec is None:
+        return f"ERROR: no job '{job_id}' found under {JOBS_DIR}."
+
+    base = JOBS_DIR / job_id
+    started = float(rec.get("started_ts", 0))
+    elapsed = int(time.time() - started)
+    kind = rec.get("kind", "job")
+    timeout = float(rec.get("timeout_s", BACKGROUND_TIMEOUT_S))
+    alive = _pid_alive(rec.get("pid"))
+    alive_note = {True: "process alive", False: "process exited", None: "liveness unknown"}[alive]
+
+    # If the transcript exists, we can report steps / done.
+    conv = _resolve_conv(rec)
+    transcript = _transcript_for(conv) if conv else None
+    if conv and not rec.get("discovered_conv"):
+        rec["discovered_conv"] = conv
+        _save_record(base, rec)
+
+    if transcript and transcript.is_file():
+        entries = _read_entries(transcript)
+        if _extract_reply(transcript) is not None:
+            return (
+                f"Job '{job_id}' ({kind}) is DONE after {elapsed}s, {len(entries)} steps. "
+                f"Collect it with antigravity_result('{job_id}')."
+            )
+        return (
+            f"Job '{job_id}' ({kind}) finalizing ({elapsed}s, {alive_note}): transcript "
+            f"is being written ({len(entries)} entries so far)."
+        )
+
+    # No transcript yet — use coarse signals.
+    if elapsed > timeout + 60 or (alive is False and elapsed > 15):
+        return (
+            f"Job '{job_id}' ({kind}) appears to have FAILED ({elapsed}s, {alive_note}, "
+            f"no transcript). Log tail: {_log_tail(base / 'agy.log') or '<none>'}"
+        )
+    if _new_brain_dirs(rec):
+        return (
+            f"Job '{job_id}' ({kind}) is WORKING ({elapsed}s, {alive_note}): agy has "
+            "started the conversation; it flushes its answer near the end."
+        )
+    return (
+        f"Job '{job_id}' ({kind}) is STARTING ({elapsed}s, {alive_note}): agy hasn't "
+        "created its conversation yet. Check again shortly."
+    )
+
+
+@mcp.tool()
 def antigravity_result(job_id: str) -> str:
     """Fetch the result of a background job, or report that it's still running.
 
@@ -591,7 +815,9 @@ def antigravity_result(job_id: str) -> str:
     base = JOBS_DIR / job_id
     scratch = base / "ws"
     started = float(rec.get("started_ts", 0))
-    conv = rec.get("conversation_id") or _conv_for_cwd(scratch)
+    # Cache (authoritative, written at completion) first; fall back to the
+    # conversation discovered for live progress.
+    conv = rec.get("conversation_id") or _conv_for_cwd(scratch) or _resolve_conv(rec)
     reply, transcript = _find_reply(scratch, conv)
 
     if reply is not None:
@@ -628,7 +854,11 @@ def antigravity_cancel(job_id: str) -> str:
         return f"ERROR: job '{job_id}' has no recorded process to cancel."
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                creationflags=_NO_WINDOW,
+            )
         else:
             os.killpg(os.getpgid(pid), 9)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -661,7 +891,7 @@ def antigravity_status() -> str:
                 continue
             status = rec.get("status", "?")
             if status == "running":
-                reply, _ = _find_reply(d / "ws", rec.get("conversation_id"))
+                reply, _ = _find_reply(d / "ws", _resolve_conv(rec))
                 if reply is not None:
                     status = "done (unfetched)"
             jobs.append(f"  - {rec['job_id']} [{rec.get('kind')}] {status} (started {rec.get('started')})")

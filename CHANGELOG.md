@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] — 2026-06-16
+
+### Fixed
+- **Windows console-window spam.** All `agy` subprocesses are now spawned with
+  `CREATE_NO_WINDOW` (instead of `DETACHED_PROCESS`, which forced a new console
+  window per process). No more PowerShell windows popping up per call.
+
+### Added
+- **No-tools directive (default on).** Prompts now instruct `agy` to answer
+  directly without running shell commands, builds, or subagents — cutting the
+  subprocess fan-out at the source. Override with `ANTIGRAVITY_ALLOW_TOOLS=1`.
+- `antigravity_progress(job_id)` — check in on a running background job. Reports
+  a coarse phase (starting / working / finalizing / done / failed) backed by the
+  agy process's liveness and whether it has created its conversation. (agy
+  flushes its transcript only near the end, so per-step streaming isn't
+  available; this is the honest signal there is.)
+
 ## [0.1.0] — 2026-06-16
 
 Initial release.

@@ -183,6 +183,46 @@ def test_result_unknown_job(env):
     assert ag.antigravity_result("nope").startswith("ERROR:")
 
 
+def test_no_tools_directive_prepended_by_default(env, monkeypatch):
+    captured = {}
+
+    def fake_run(cmd, cwd=None, **kwargs):
+        captured["cmd"] = cmd
+        env["cache"].write_text(json.dumps({cwd: "c"}), encoding="utf-8")
+        _write_transcript(env["brain"], "c", _reply_entry("x"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ag.subprocess, "run", fake_run)
+    ag.ask_antigravity("hello")
+    prompt_arg = captured["cmd"][2]
+    assert "do not run terminal" in prompt_arg.lower()
+
+
+def test_progress_running_then_done(env, monkeypatch):
+    monkeypatch.setattr(ag.subprocess, "Popen", _FakePopen)
+    ag.ask_antigravity("q", background=True)
+    jid = next(env["jobs"].iterdir()).name
+
+    # No transcript indexed yet — not done, awaiting first activity.
+    assert "DONE" not in ag.antigravity_progress(jid)
+
+    scratch = str(env["jobs"] / jid / "ws")
+    env["cache"].write_text(json.dumps({scratch: "pconv"}), encoding="utf-8")
+
+    # In-progress: an intermediate entry, no DONE reply yet.
+    p = env["brain"] / "pconv" / ".system_generated" / "logs" / "transcript.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(
+        json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "IN_PROGRESS", "content": "thinking..."}) + "\n",
+        encoding="utf-8",
+    )
+    assert "finalizing" in ag.antigravity_progress(jid).lower()
+
+    # Finished.
+    _write_transcript(env["brain"], "pconv", _reply_entry("final"))
+    assert "DONE" in ag.antigravity_progress(jid)
+
+
 def test_status_lists_jobs(env, monkeypatch):
     monkeypatch.setattr(ag, "AGY_BIN", "definitely-not-real-xyz")
     monkeypatch.setattr(ag.subprocess, "Popen", _FakePopen)
