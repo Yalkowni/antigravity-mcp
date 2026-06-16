@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-mcp"
+version = "0.1.0"
+description = "Local MCP server bridging to a Google Antigravity OpenAI-compatible proxy"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Yalkowni" }]
+keywords = ["mcp", "antigravity", "gemini", "claude", "llm", "proxy"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "mcp>=1.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/Yalkowni/antigravity-mcp"
+Issues = "https://github.com/Yalkowni/antigravity-mcp/issues"
+
+[project.scripts]
+antigravity-mcp = "antigravity_mcp:main"
+
+[tool.setuptools]
+py-modules = ["antigravity_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
